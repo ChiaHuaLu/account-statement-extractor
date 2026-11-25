@@ -5,7 +5,8 @@
 //
 //	go run . <directory> [output.csv]
 //
-// If output.csv is omitted, "statements_summary.csv" is created inside <directory>.
+// If output.csv is omitted, "statements_summary.csv" is created in the current
+// working directory (where the program is run from).
 package main
 
 import (
@@ -55,7 +56,7 @@ func main() {
 		os.Exit(1)
 	}
 	dir := os.Args[1]
-	outPath := filepath.Join(dir, "statements_summary.csv")
+	outPath := "statements_summary.csv" // relative path = current working directory
 	if len(os.Args) >= 3 {
 		outPath = os.Args[2]
 	}
@@ -191,12 +192,12 @@ func writeCSV(path string, rows []Statement) error {
 		rec := []string{
 			s.FileName,
 			s.StatementDate,
-			f2(s.CurrentDue),
-			f2(s.BeginningBalance),
-			f2(s.Payment),
-			f2(s.Interest),
-			f2(s.Principal),
-			f2(s.EndingBalance),
+			fmt.Sprintf("$%.2f", s.CurrentDue),
+			fmt.Sprintf("$%.2f", s.BeginningBalance),
+			fmt.Sprintf("$%.2f", s.Payment),
+			fmt.Sprintf("$%.2f", s.Interest),
+			fmt.Sprintf("$%.2f", s.Principal),
+			fmt.Sprintf("$%.2f", s.EndingBalance),
 		}
 		if err := w.Write(rec); err != nil {
 			return err
@@ -204,8 +205,6 @@ func writeCSV(path string, rows []Statement) error {
 	}
 	return w.Error()
 }
-
-func f2(v float64) string { return strconv.FormatFloat(v, 'f', 2, 64) }
 
 func fatal(err error) {
 	fmt.Fprintln(os.Stderr, "ERROR:", err)
