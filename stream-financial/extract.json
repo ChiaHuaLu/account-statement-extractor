@@ -1,0 +1,155 @@
+{
+  "description": "Stream Financial monthly loan statements",
+  "file_pattern": "*.pdf",
+  "text": {
+    "normalize_whitespace": true
+  },
+  "fields": [
+    {
+      "name": "file_name",
+      "source": "filename"
+    },
+    {
+      "name": "statement_date",
+      "pattern": "Statement\\s*Date:\\s*(\\d{2}/\\d{2}/\\d{4})",
+      "required": true
+    },
+    {
+      "name": "current_due",
+      "pattern": "Total\\s*Current\\s*Due:\\s*(-?[\\d,]+\\.\\d{2})",
+      "required": true,
+      "transforms": [
+        "to_number"
+      ]
+    },
+    {
+      "name": "beginning_balance",
+      "pattern": "Beginning\\s*Balance\\s*(-?[\\d,]+\\.\\d{2})",
+      "required": true,
+      "transforms": [
+        "to_number"
+      ]
+    },
+    {
+      "name": "payment_amount",
+      "description": "Sum of all Payment rows (0 if there were none)",
+      "pattern": "(-?[\\d,]+\\.\\d{2})\\s*Payment\\s*-?[\\d,]+\\.\\d{2}\\s*-?[\\d,]+\\.\\d{2}",
+      "match": "all",
+      "aggregate": "sum",
+      "transforms": [
+        "to_number",
+        "abs"
+      ]
+    },
+    {
+      "name": "principal",
+      "pattern": "-?[\\d,]+\\.\\d{2}\\s*Payment\\s*(-?[\\d,]+\\.\\d{2})\\s*-?[\\d,]+\\.\\d{2}",
+      "match": "all",
+      "aggregate": "sum",
+      "transforms": [
+        "to_number",
+        "abs"
+      ]
+    },
+    {
+      "name": "interest",
+      "pattern": "-?[\\d,]+\\.\\d{2}\\s*Payment\\s*-?[\\d,]+\\.\\d{2}\\s*(-?[\\d,]+\\.\\d{2})",
+      "match": "all",
+      "aggregate": "sum",
+      "transforms": [
+        "to_number",
+        "abs"
+      ]
+    },
+    {
+      "name": "ending_balance",
+      "pattern": "Ending\\s*Balance\\s*(-?[\\d,]+\\.\\d{2})",
+      "required": true,
+      "transforms": [
+        "to_number"
+      ]
+    }
+  ],
+  "output": {
+    "file": "statements_summary.csv",
+    "delimiter": ",",
+    "header": true,
+    "on_error": "skip",
+    "sort": {
+      "by": "statement_date",
+      "type": "date",
+      "date_format": "MM/DD/YYYY",
+      "order": "asc"
+    },
+    "columns": [
+      {
+        "header": "File Name",
+        "field": "file_name"
+      },
+      {
+        "header": "Date",
+        "field": "statement_date"
+      },
+      {
+        "header": "Current Due",
+        "field": "current_due",
+        "transforms": [
+          {
+            "op": "format_number",
+            "decimals": 2
+          }
+        ]
+      },
+      {
+        "header": "Beginning Balance",
+        "field": "beginning_balance",
+        "transforms": [
+          {
+            "op": "format_number",
+            "decimals": 2
+          }
+        ]
+      },
+      {
+        "header": "Payment",
+        "field": "payment_amount",
+        "transforms": [
+          {
+            "op": "format_number",
+            "decimals": 2
+          }
+        ]
+      },
+      {
+        "header": "Interest",
+        "field": "interest",
+        "transforms": [
+          {
+            "op": "format_number",
+            "decimals": 2
+          }
+        ]
+      },
+      {
+        "header": "Principal",
+        "field": "principal",
+        "transforms": [
+          {
+            "op": "format_number",
+            "decimals": 2
+          }
+        ]
+      },
+      {
+        "header": "Ending Balance",
+        "field": "ending_balance",
+        "transforms": [
+          {
+            "op": "format_number",
+            "decimals": 2
+          }
+        ]
+      }
+    ]
+  }
+}

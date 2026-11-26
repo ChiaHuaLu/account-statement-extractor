@@ -1,21 +1,23 @@
-// stream-summary: reads Stream Financial monthly statement PDFs in a directory
-// and writes one summary CSV with a row per statement.
+// stream-summary: a config-driven PDF-to-CSV extractor.
 //
 // Usage:
 //
-//	go run . <directory> [output.csv]
+//	go run . [flags] <directory> [output.csv]
 //
-// If output.csv is omitted, "statements_summary.csv" is created in the current
-// working directory (where the program is run from).
+// The directory holds the PDFs plus a JSON config (default: <directory>/extract.json)
+// describing which fields to extract, how to transform them, and what the CSV
+// should look like. See extract.json for a worked example.
 package main
 
 import (
-	"encoding/csv"
+	"bufio"
+	"errors"
+	"flag"
 	"fmt"
-	"io"
+	"math"
 	"os"
+	"path"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,186 +26,482 @@ import (
 	"github.com/ledongthuc/pdf"
 )
 
-// Statement holds the key fields from one PDF.
-type Statement struct {
-	FileName         string
-	StatementDate    string
-	CurrentDue       float64
-	BeginningBalance float64
-	Payment          float64
-	Interest         float64
-	Principal        float64
-	EndingBalance    float64
-	parsedDate       time.Time
+// Row is the result of processing one PDF.
+type Row struct {
+	File  string
+	Vals  map[string]string // every field's final value
+	Cells []string          // output cells, in column order
+	Errs  []error
 }
-
-const num = `(-?[\d,]+\.\d{2})`
-
-var (
-	reStatementDate = regexp.MustCompile(`Statement\s*Date:\s*(\d{2}/\d{2}/\d{4})`)
-	reCurrentDue    = regexp.MustCompile(`Total\s*Current\s*Due:\s*` + num)
-	reBeginning     = regexp.MustCompile(`Beginning\s*Balance\s*` + num)
-	reEnding        = regexp.MustCompile(`Ending\s*Balance\s*` + num)
-	// Transaction row: "<date> <amount> Payment <principal> <interest> <balance>"
-	// "Total Payment Due" is not matched because it is not preceded by an amount
-	// and not followed by two amounts.
-	rePayment = regexp.MustCompile(num + `\s*Payment\s*` + num + `\s*` + num)
-)
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprintf(os.Stderr, "Usage: %s <directory> [output.csv]\n", filepath.Base(os.Args[0]))
-		os.Exit(1)
+	configPath := flag.String("config", "", "path to the JSON config (default: <directory>/extract.json)")
+	outPath := flag.String("out", "", "output CSV path (overrides output.file in the config)")
+	dump := flag.Bool("dump-text", false, "print the text extracted from each PDF and exit (useful for writing patterns)")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: %s [flags] <directory> [output.csv]\n\nFlags:\n", filepath.Base(os.Args[0]))
+		flag.PrintDefaults()
 	}
-	dir := os.Args[1]
-	outPath := "statements_summary.csv" // relative path = current working directory
-	if len(os.Args) >= 3 {
-		outPath = os.Args[2]
+	flag.Parse()
+	if flag.NArg() < 1 || flag.NArg() > 2 {
+		flag.Usage()
+		os.Exit(2)
+	}
+	dir := flag.Arg(0)
+	if flag.NArg() == 2 && *outPath == "" {
+		*outPath = flag.Arg(1)
 	}
 
-	files, err := filepath.Glob(filepath.Join(dir, "*.pdf"))
+	cfgFile := *configPath
+	if cfgFile == "" {
+		cfgFile = filepath.Join(dir, "extract.json")
+	}
+	cfg, err := LoadConfig(cfgFile)
+	if err != nil {
+		if *dump && errors.Is(err, os.ErrNotExist) {
+			cfg = defaultConfig() // dumping text before a config exists is fine
+		} else {
+			fatal(err)
+		}
+	}
+
+	files, err := listFiles(dir, cfg.FilePattern)
 	if err != nil {
 		fatal(err)
 	}
-	// Also pick up upper-case extensions.
-	more, _ := filepath.Glob(filepath.Join(dir, "*.PDF"))
-	files = append(files, more...)
 	if len(files) == 0 {
-		fatal(fmt.Errorf("no PDF files found in %q", dir))
+		fatal(fmt.Errorf("no files matching %q in %s", cfg.FilePattern, dir))
 	}
 
-	var statements []Statement
+	if *dump {
+		dumpText(files, *cfg.Text.NormalizeWhitespace)
+		return
+	}
+
+	var rows []*Row
 	for _, f := range files {
-		st, err := parseStatement(f)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: skipping %s: %v\n", filepath.Base(f), err)
+		row := processFile(f, cfg)
+		if len(row.Errs) > 0 {
+			for _, e := range row.Errs {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", row.File, e)
+			}
+			switch cfg.Output.OnError {
+			case "fail":
+				fatal(errors.New(`stopping because output.on_error is "fail"`))
+			case "skip":
+				fmt.Fprintf(os.Stderr, "  -> skipping %s\n", row.File)
+				continue
+			}
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) == 0 {
+		fatal(errors.New("no rows to write"))
+	}
+
+	sortRows(rows, cfg.Output.Sort)
+
+	out := cfg.Output.File
+	if *outPath != "" {
+		out = *outPath
+	}
+	if err := writeCSV(out, &cfg.Output, rows); err != nil {
+		fatal(err)
+	}
+	fmt.Printf("Wrote %d row(s) to %s\n", len(rows), out)
+}
+
+// ---------------------------------------------------------------------------
+// Files and PDF text
+// ---------------------------------------------------------------------------
+
+func listFiles(dir, pattern string) ([]string, error) {
+	entries, err := os.ReadDir(dir) // sorted by file name
+	if err != nil {
+		return nil, err
+	}
+	pat := strings.ToLower(pattern)
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() {
 			continue
 		}
-		statements = append(statements, st)
-	}
-	if len(statements) == 0 {
-		fatal(fmt.Errorf("no statements could be parsed"))
-	}
-
-	// Chronological order.
-	sort.Slice(statements, func(i, j int) bool {
-		if statements[i].parsedDate.Equal(statements[j].parsedDate) {
-			return statements[i].FileName < statements[j].FileName
+		ok, err := path.Match(pat, strings.ToLower(e.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("bad file_pattern %q: %w", pattern, err)
 		}
-		return statements[i].parsedDate.Before(statements[j].parsedDate)
-	})
-
-	if err := writeCSV(outPath, statements); err != nil {
-		fatal(err)
+		if ok {
+			out = append(out, filepath.Join(dir, e.Name()))
+		}
 	}
-	fmt.Printf("Wrote %d row(s) to %s\n", len(statements), outPath)
+	return out, nil
 }
 
-func parseStatement(path string) (Statement, error) {
-	text, err := extractText(path)
+// extractPages returns the text of each page.
+func extractPages(file string, normalize bool) (pages []string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("PDF parser crashed: %v", r)
+		}
+	}()
+	f, r, err := pdf.Open(file)
 	if err != nil {
-		return Statement{}, err
-	}
-
-	st := Statement{FileName: filepath.Base(path)}
-
-	m := reStatementDate.FindStringSubmatch(text)
-	if m == nil {
-		return st, fmt.Errorf("Statement Date not found")
-	}
-	st.StatementDate = m[1]
-	st.parsedDate, _ = time.Parse("01/02/2006", m[1])
-
-	if st.CurrentDue, err = findAmount(reCurrentDue, text, "Total Current Due"); err != nil {
-		return st, err
-	}
-	if st.BeginningBalance, err = findAmount(reBeginning, text, "Beginning Balance"); err != nil {
-		return st, err
-	}
-	if st.EndingBalance, err = findAmount(reEnding, text, "Ending Balance"); err != nil {
-		return st, err
-	}
-
-	// Sum all payment rows in the period (normally just one). Absolute values.
-	for _, pm := range rePayment.FindAllStringSubmatch(text, -1) {
-		amt, _ := parseAmount(pm[1])
-		principal, _ := parseAmount(pm[2])
-		interest, _ := parseAmount(pm[3])
-		st.Payment += abs(amt)
-		st.Principal += abs(principal)
-		st.Interest += abs(interest)
-	}
-	return st, nil
-}
-
-func extractText(path string) (string, error) {
-	f, r, err := pdf.Open(path)
-	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer f.Close()
 
-	reader, err := r.GetPlainText()
+	for i := 1; i <= r.NumPage(); i++ {
+		p := r.Page(i)
+		if p.V.IsNull() {
+			pages = append(pages, "")
+			continue
+		}
+		txt, err := p.GetPlainText(nil)
+		if err != nil {
+			return nil, fmt.Errorf("page %d: %w", i, err)
+		}
+		if normalize {
+			txt = strings.Join(strings.Fields(txt), " ")
+		}
+		pages = append(pages, txt)
+	}
+	return pages, nil
+}
+
+func dumpText(files []string, normalize bool) {
+	for _, f := range files {
+		fmt.Printf("===== %s =====\n", filepath.Base(f))
+		pages, err := extractPages(f, normalize)
+		if err != nil {
+			fmt.Printf("ERROR: %v\n", err)
+			continue
+		}
+		for i, p := range pages {
+			fmt.Printf("--- page %d ---\n%s\n", i+1, p)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Per-file pipeline
+// ---------------------------------------------------------------------------
+
+func processFile(fullPath string, cfg *Config) *Row {
+	row := &Row{File: filepath.Base(fullPath), Vals: map[string]string{}}
+
+	var pages []string
+	var textErr error
+	if cfg.usesText() {
+		pages, textErr = extractPages(fullPath, *cfg.Text.NormalizeWhitespace)
+		if textErr != nil {
+			row.Errs = append(row.Errs, fmt.Errorf("reading PDF text: %w", textErr))
+		}
+	}
+
+	failed := map[string]bool{}
+	for _, f := range cfg.Fields {
+		if f.Source == "text" && textErr != nil {
+			failed[f.Name] = true // already reported
+			row.Vals[f.Name] = ""
+			continue
+		}
+		v, err := f.extract(row.File, pages, row.Vals)
+		if err != nil {
+			row.Errs = append(row.Errs, fmt.Errorf("field %q: %w", f.Name, err))
+			failed[f.Name] = true
+			v = ""
+		}
+		row.Vals[f.Name] = v
+	}
+
+	for _, col := range cfg.Output.Columns {
+		if failed[col.Field] {
+			row.Cells = append(row.Cells, "")
+			continue
+		}
+		v, err := applyAll(row.Vals[col.Field], col.Transforms)
+		if err != nil {
+			row.Errs = append(row.Errs, fmt.Errorf("column %q: %w", col.Header, err))
+			v = ""
+		}
+		row.Cells = append(row.Cells, v)
+	}
+	return row
+}
+
+// extract produces the field's final value for one PDF.
+func (f *Field) extract(fileName string, pages []string, vals map[string]string) (string, error) {
+	var raw []string
+
+	switch f.Source {
+	case "constant":
+		raw = []string{f.Value}
+	case "computed":
+		lookup := func(name string) (float64, error) {
+			s, ok := vals[name]
+			if !ok {
+				return 0, fmt.Errorf("unknown field %q", name)
+			}
+			n, err := parseNumber(s)
+			if err != nil {
+				return 0, fmt.Errorf("field %q: %w", name, err)
+			}
+			return n, nil
+		}
+		n, err := evalExpr(f.Expr, lookup, false)
+		if err != nil {
+			return "", err
+		}
+		raw = []string{numStr(n)}
+	case "filename":
+		if f.re == nil {
+			raw = []string{fileName}
+		} else {
+			raw = f.find(fileName)
+		}
+	case "text":
+		text, err := f.selectText(pages)
+		if err != nil {
+			return "", err
+		}
+		raw = f.find(text)
+	}
+
+	if len(raw) == 0 {
+		switch {
+		case f.Match == "all" && (f.Aggregate == "sum" || f.Aggregate == "count"):
+			// no matches is a legitimate 0 for these; fall through to aggregate
+		case f.Default != nil:
+			return applyAll(*f.Default, f.PostTransforms)
+		case f.Required:
+			return "", errors.New("no match found")
+		default:
+			return "", nil
+		}
+	}
+
+	for i := range raw {
+		v, err := applyAll(raw[i], f.Transforms)
+		if err != nil {
+			return "", err
+		}
+		raw[i] = v
+	}
+
+	sep := ", "
+	if f.Separator != nil {
+		sep = *f.Separator
+	}
+	v, err := aggregate(f.Aggregate, sep, raw)
 	if err != nil {
 		return "", err
 	}
-	b, err := io.ReadAll(reader)
-	if err != nil {
-		return "", err
+	return applyAll(v, f.PostTransforms)
+}
+
+func (f *Field) selectText(pages []string) (string, error) {
+	var text string
+	if f.Page > 0 {
+		if f.Page > len(pages) {
+			return "", fmt.Errorf("page %d requested but the PDF has %d page(s)", f.Page, len(pages))
+		}
+		text = pages[f.Page-1]
+	} else {
+		text = strings.Join(pages, "\n")
 	}
-	return string(b), nil
-}
-
-func findAmount(re *regexp.Regexp, text, label string) (float64, error) {
-	m := re.FindStringSubmatch(text)
-	if m == nil {
-		return 0, fmt.Errorf("%s not found", label)
+	if f.Scope != nil {
+		var ok bool
+		if text, ok = f.Scope.cut(text); !ok {
+			return "", nil
+		}
 	}
-	return parseAmount(m[1])
+	return text, nil
 }
 
-func parseAmount(s string) (float64, error) {
-	return strconv.ParseFloat(strings.ReplaceAll(s, ",", ""), 64)
-}
-
-func abs(f float64) float64 {
-	if f < 0 {
-		return -f
+// cut returns the text after Start and before End. ok is false if Start is set but not found.
+func (s *Scope) cut(text string) (string, bool) {
+	if s.startRe != nil {
+		loc := s.startRe.FindStringIndex(text)
+		if loc == nil {
+			return "", false
+		}
+		text = text[loc[1]:]
 	}
-	return f
+	if s.endRe != nil {
+		if loc := s.endRe.FindStringIndex(text); loc != nil {
+			text = text[:loc[0]]
+		}
+	}
+	return text, true
 }
 
-func writeCSV(path string, rows []Statement) error {
-	out, err := os.Create(path)
+// find returns the selected capture group of the selected match(es).
+func (f *Field) find(text string) []string {
+	all := f.re.FindAllStringSubmatch(text, -1)
+	if len(all) == 0 {
+		return nil
+	}
+	switch {
+	case f.Index > 0:
+		if f.Index > len(all) {
+			return nil
+		}
+		return []string{all[f.Index-1][f.group]}
+	case f.Match == "all":
+		out := make([]string, len(all))
+		for i, m := range all {
+			out[i] = m[f.group]
+		}
+		return out
+	case f.Match == "last":
+		return []string{all[len(all)-1][f.group]}
+	}
+	return []string{all[0][f.group]}
+}
+
+func aggregate(kind, sep string, vals []string) (string, error) {
+	switch kind {
+	case "first":
+		return vals[0], nil
+	case "last":
+		return vals[len(vals)-1], nil
+	case "join":
+		return strings.Join(vals, sep), nil
+	case "count":
+		return strconv.Itoa(len(vals)), nil
+	case "sum", "min", "max":
+		var nums []float64
+		for _, s := range vals {
+			if strings.TrimSpace(s) == "" {
+				continue
+			}
+			n, err := parseNumber(s)
+			if err != nil {
+				return "", err
+			}
+			nums = append(nums, n)
+		}
+		if len(nums) == 0 {
+			if kind == "sum" {
+				return "0", nil
+			}
+			return "", nil
+		}
+		acc := nums[0]
+		for _, n := range nums[1:] {
+			switch kind {
+			case "sum":
+				acc += n
+			case "min":
+				acc = math.Min(acc, n)
+			case "max":
+				acc = math.Max(acc, n)
+			}
+		}
+		return numStr(acc), nil
+	}
+	return "", fmt.Errorf("unknown aggregate %q", kind)
+}
+
+// ---------------------------------------------------------------------------
+// Sorting and CSV output
+// ---------------------------------------------------------------------------
+
+func sortRows(rows []*Row, s *Sort) {
+	if s == nil {
+		return
+	}
+	layout := goLayout(s.DateFormat)
+	key := func(v string) float64 { // unparseable values sort first
+		switch s.Type {
+		case "number":
+			if n, err := parseNumber(v); err == nil {
+				return n
+			}
+		case "date":
+			if t, err := time.Parse(layout, strings.TrimSpace(v)); err == nil {
+				return float64(t.Unix())
+			}
+		}
+		return -math.MaxFloat64
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, b := rows[i].Vals[s.By], rows[j].Vals[s.By]
+		var c int
+		if s.Type == "string" {
+			c = strings.Compare(a, b)
+		} else {
+			ka, kb := key(a), key(b)
+			switch {
+			case ka < kb:
+				c = -1
+			case ka > kb:
+				c = 1
+			}
+		}
+		if s.Order == "desc" {
+			return c > 0
+		}
+		return c < 0
+	})
+}
+
+func writeCSV(file string, o *Output, rows []*Row) error {
+	f, err := os.Create(file)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	w := bufio.NewWriter(f)
 
-	w := csv.NewWriter(out)
-	defer w.Flush()
+	delim := ","
+	if o.Delimiter != nil {
+		delim = *o.Delimiter
+	}
+	nl := "\n"
+	if o.LineEnding == "crlf" {
+		nl = "\r\n"
+	}
+	writeRow := func(cells []string) {
+		for i, c := range cells {
+			if i > 0 {
+				w.WriteString(delim)
+			}
+			w.WriteString(quoteCell(c, delim, o.QuoteAll))
+		}
+		w.WriteString(nl)
+	}
 
-	header := []string{"File Name", "Statement Date", "Current Due", "Beginning Balance",
-		"Payment Amount", "Interest", "Principal", "Ending Balance"}
-	if err := w.Write(header); err != nil {
+	if o.BOM {
+		w.WriteString("\ufeff")
+	}
+	if o.Header == nil || *o.Header {
+		headers := make([]string, len(o.Columns))
+		for i, c := range o.Columns {
+			headers[i] = c.Header
+			fmt.Println("Header:", c.Header)
+		}
+		writeRow(headers)
+	}
+	for _, r := range rows {
+		writeRow(r.Cells)
+	}
+
+	if err := w.Flush(); err != nil {
+		f.Close()
 		return err
 	}
-	for _, s := range rows {
-		rec := []string{
-			s.FileName,
-			s.StatementDate,
-			fmt.Sprintf("$%.2f", s.CurrentDue),
-			fmt.Sprintf("$%.2f", s.BeginningBalance),
-			fmt.Sprintf("$%.2f", s.Payment),
-			fmt.Sprintf("$%.2f", s.Interest),
-			fmt.Sprintf("$%.2f", s.Principal),
-			fmt.Sprintf("$%.2f", s.EndingBalance),
-		}
-		if err := w.Write(rec); err != nil {
-			return err
-		}
+	return f.Close()
+}
+
+func quoteCell(s, delim string, all bool) string {
+	sep := delim
+	if t := strings.TrimSpace(delim); t != "" {
+		sep = t // for ", " only the comma matters
 	}
-	return w.Error()
+	if all || strings.ContainsAny(s, "\"\r\n") || strings.Contains(s, sep) {
+		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+	}
+	return s
 }
 
 func fatal(err error) {
